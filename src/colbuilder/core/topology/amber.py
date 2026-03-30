@@ -15,7 +15,15 @@ from colorama import Fore, Style
 from typing import List, Any, Optional, Dict, Union, Tuple, Set
 
 from colbuilder.core.geometry.system import System
-from colbuilder.core.geometry.crosslink import read_crosslink, Crosslink
+from colbuilder.core.geometry.crosslink import (
+    CROSSLINK_PAIR_DISTANCE_CUTOFF,
+    TRIVALENT_ALDEHYDE_ATOMS,
+    TRIVALENT_AMINE_ATOMS,
+    Crosslink,
+    are_compatible_crosslinks,
+    crosslink_marker_key,
+    read_crosslink,
+)
 from colbuilder.core.utils.dec import timeit
 from colbuilder.core.utils.files import FileManager
 from colbuilder.core.utils.config import ColbuilderConfig
@@ -119,7 +127,10 @@ class Amber:
                 for cl2 in all_crosslinks[i+1:]:
                     if cl1.model_id != cl2.model_id:
                         distance = np.linalg.norm(cl1.position - cl2.position)
-                        if distance < 5.0 and self._are_compatible_crosslinks(cl1, cl2):
+                        if (
+                            distance < CROSSLINK_PAIR_DISTANCE_CUTOFF
+                            and are_compatible_crosslinks(cl1, cl2)
+                        ):
                             crosslink_pairs.append((cl1, cl2))
                             LOG.debug(
                                 f"  Crosslink pair: model {cl1.model_id} ({cl1.resname}) - "
@@ -159,38 +170,11 @@ class Amber:
         LOG.error(f"Failed to create merged PDB for group {model_group}")
         return None
 
-    def _are_compatible_crosslinks(self, cl1: Crosslink, cl2: Crosslink) -> bool:
-        """
-        Check if two crosslinks are compatible for bonding.
-        
-        Args:
-            cl1: First crosslink
-            cl2: Second crosslink
-            
-        Returns:
-            True if crosslinks can form a bond
-        """
-        # Divalent crosslinks (D-type)
-        divalent_aldehyde = {'L4Y', 'L4X', 'LY4', 'LX4', 'LGX', 'LPS'}
-        divalent_amine = {'L5Y', 'L5X', 'LY5', 'LX5', 'AGS', 'APD'}
-        
-        # Trivalent crosslinks (T-type)
-        trivalent_aldehyde = {'LYX', 'LXY', 'LYY', 'LXX'}
-        trivalent_amine = {'LY2', 'LX2', 'LY3', 'LX3', 'L3Y', 'L2Y', 'L3X', 'L2X'}
-        
-        # Divalent pairs: aldehyde + amine
-        if cl1.resname in divalent_aldehyde and cl2.resname in divalent_amine:
-            return True
-        if cl1.resname in divalent_amine and cl2.resname in divalent_aldehyde:
-            return True
-        
-        # Trivalent pairs: aldehyde + amine
-        if cl1.resname in trivalent_aldehyde and cl2.resname in trivalent_amine:
-            return True
-        if cl1.resname in trivalent_amine and cl2.resname in trivalent_aldehyde:
-            return True
-        
-        return False
+    def _matches_crosslink_marker(self, atom_name: str, resname: str, crosslink: Crosslink) -> bool:
+        marker_key = crosslink_marker_key(crosslink)
+        if marker_key is not None:
+            return marker_key == (resname, atom_name)
+        return resname == crosslink.resname and self._is_crosslink_atom(atom_name, resname, crosslink.type)
     
     def find_atom_indices_for_crosslinks(
         self,
@@ -252,8 +236,7 @@ class Amber:
                 atom_idx = atom['index']
 
                 # Check if this atom matches cl1
-                if (atom['residue_name'] == cl1.resname and
-                    self._is_crosslink_atom(atom['atom_name'], cl1.resname, cl1.type)):
+                if self._matches_crosslink_marker(atom['atom_name'], atom['residue_name'], cl1):
                     if atom_idx in gro_coords:
                         d = np.linalg.norm(gro_coords[atom_idx] - cl1.position)
                         if d < best_dist1 and d < 5.0:
@@ -261,8 +244,7 @@ class Amber:
                             best_atom1_idx = atom_idx
 
                 # Check if this atom matches cl2
-                if (atom['residue_name'] == cl2.resname and
-                    self._is_crosslink_atom(atom['atom_name'], cl2.resname, cl2.type)):
+                if self._matches_crosslink_marker(atom['atom_name'], atom['residue_name'], cl2):
                     if atom_idx in gro_coords:
                         d = np.linalg.norm(gro_coords[atom_idx] - cl2.position)
                         if d < best_dist2 and d < 5.0:
@@ -308,11 +290,9 @@ class Amber:
         - Side "B": amine side (e.g., LY3 CG or LY2 CB)
         """
         if crosslink_type == "T":
-            is_A = (resname in ("LYX", "LXY", "LYY", "LXX") and atom_name in ("C13", "C12"))
-            is_B = (
-                (resname in ("LY3", "LX3", "L3Y", "L2Y", "L3X", "L2X") and atom_name == "CG")
-                or (resname in ("LY2", "LX2") and atom_name == "CB")
-            )
+            atom_key = (resname, atom_name)
+            is_A = atom_key in TRIVALENT_ALDEHYDE_ATOMS
+            is_B = atom_key in TRIVALENT_AMINE_ATOMS
             if want_side == "A":
                 return is_A
             if want_side == "B":
@@ -549,7 +529,14 @@ class Amber:
                 atom1_idx, atom2_idx = bond_data['atoms']
                 cl1, cl2 = bond_data['cl1'], bond_data['cl2']
                 
-                comment = f"; Crosslink bond {i+1}: {cl1.resname}{cl1.resid}{cl1.chain} - {cl2.resname}{cl2.resid}{cl2.chain} (Type: {cl1.type}-{cl2.type})\n"
+                cl1_atom = getattr(cl1, "atom_name", "?")
+                cl2_atom = getattr(cl2, "atom_name", "?")
+                comment = (
+                    f"; Crosslink bond {i+1}: "
+                    f"{cl1.resname}{cl1.resid}{cl1.chain}:{cl1_atom} - "
+                    f"{cl2.resname}{cl2.resid}{cl2.chain}:{cl2_atom} "
+                    f"(Type: {cl1.type}-{cl2.type})\n"
+                )
                 bond_entry = f"{atom1_idx} {atom2_idx}     1\n"
                 
                 crosslink_entries.append(comment)

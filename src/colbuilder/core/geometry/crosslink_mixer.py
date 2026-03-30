@@ -202,6 +202,7 @@ class CrosslinkMixer:
         base_dir: Path,
         allowed_resnames: Optional[Set[str]] = None,
         config: Optional[ColbuilderConfig] = None,
+        system: Optional[System] = None,
     ) -> None:
         """
         Detect and mutate unpaired markers in ``geom_dir`` caps files.
@@ -211,6 +212,7 @@ class CrosslinkMixer:
                 base_dir=base_dir,
                 geom_dir=geom_dir,
                 allowed_resnames=allowed_resnames,
+                system=system,
             )
             entries, _ = fixer.run()
             if entries:
@@ -243,9 +245,8 @@ class CrosslinkMixer:
                 parts = line.split()
                 if len(parts) < 4:
                     continue
-                pdb_name, _, resid, chain = parts[:4]
-                orig_res = parts[1].upper()
-                target_res = "ARG" if orig_res in {"AGS", "APD"} else "LYS"
+                pdb_name, target_res, resid, chain = parts[:4]
+                target_res = target_res.upper()
                 lines.append(f"{pdb_name} {target_res} {resid} {chain}")
 
             if not lines:
@@ -526,6 +527,7 @@ class CrosslinkMixer:
                     base_dir=type_dir,
                     allowed_resnames=None,
                     config=config,
+                    system=system,
                 )
 
             # After fixing per-type caps, compute average AGE markers per model for each type
@@ -577,6 +579,7 @@ class CrosslinkMixer:
                     base_dir=self.path_wd,
                     geom_dir=temp_dir,
                     allowed_resnames=None,
+                    system=system,
                 )
                 entries, _ = fixer.run()
                 if entries:

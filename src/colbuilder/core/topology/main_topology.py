@@ -14,6 +14,7 @@ from colorama import init, Fore, Style
 
 from colbuilder.core.utils.files import FileManager, managed_resources
 from colbuilder.core.geometry.system import System
+from colbuilder.core.geometry.geometry_replacer import CrosslinkReplacer
 from colbuilder.core.topology.amber import Amber, build_amber99
 from colbuilder.core.topology.martini import Martini, build_martini3
 from colbuilder.core.utils.dec import timeit
@@ -198,6 +199,29 @@ async def build_topology(system: System, config: ColbuilderConfig, file_manager:
                 LOG.warning("No caps directory found in expected locations")
                 LOG.debug(f"Searched: {[str(p) for p in cap_dir_candidates]}")
                 # This is not necessarily fatal - caps might be created by extract_and_cap_models_from_pdb
+            elif system is not None:
+                try:
+                    replacer = CrosslinkReplacer()
+                    replacer.file_manager = file_manager
+                    fixed_dir, auto_entries = await replacer.auto_fix_unpaired_caps(
+                        source_dir=geometry_dir,
+                        dest_dir=Path(original_dir) / ".tmp" / "replace_manual",
+                        working_dir_root=Path(original_dir),
+                        config=config,
+                        system=system,
+                    )
+                    if auto_entries:
+                        geometry_dir = fixed_dir
+                        config.auto_fix_unpaired = True
+                        LOG.info(
+                            "Auto-fixed %d unpaired crosslinks before topology generation",
+                            len(auto_entries),
+                        )
+                except Exception as e:
+                    LOG.warning(
+                        "Automatic unpaired crosslink fix before topology generation failed: %s",
+                        e,
+                    )
             
             # Collect cap files if geometry_dir exists
             cap_files: List[Path] = []

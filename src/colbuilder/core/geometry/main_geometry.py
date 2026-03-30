@@ -10,8 +10,6 @@ import time
 import shutil
 import traceback
 import asyncio
-import logging
-import copy
 from pathlib import Path
 from typing import Optional, Set, List, Union, Tuple, Dict
 
@@ -391,29 +389,6 @@ class GeometryService:
                 self.crystal_service.set_file_manager(self.file_manager)
                 system = await self.crystal_service.build(temp_config)
 
-                geometry_only_system = copy.deepcopy(system)
-
-                # Only write geometry-only PDB if no mixing or replacement will follow
-                if not (temp_config.mix_bool or temp_config.replace_bool):
-                    output_prefix = temp_config.output or temp_config.species
-                    output_pdb_path = geometry_dir / f"{output_prefix}.pdb"
-
-                    import logging
-                    original_level = LOG.level
-                    try:
-                        LOG.setLevel(logging.ERROR)  # Suppress non-error messages
-                        system.write_pdb(
-                            pdb_out=output_pdb_path,
-                            fibril_length=temp_config.fibril_length,
-                            cleanup=False,
-                            temp_dir=geometry_dir,
-                        )
-                    finally:
-                        LOG.setLevel(original_level)
-
-                    final_pdb = self.file_manager.copy_to_output(output_pdb_path)
-                    return system, final_pdb
-
             # Perform mixing if required
             if temp_config.mix_bool and system:
                 LOG.section("Mixing geometry...")
@@ -421,33 +396,28 @@ class GeometryService:
                 system, _ = await self.mixer_service.mix(system, temp_config, mixing_dir)
                 LOG.info("Mixing completed.")
 
-            # Determine if replacement is requested
-            replacement_requested = bool(
-                temp_config.replace_bool
-                or getattr(temp_config, "auto_fix_unpaired", False)
-                or (
-                    temp_config.ratio_replace is not None
-                    and float(temp_config.ratio_replace) > 0
-                )
-                or temp_config.replace_file
-                or getattr(temp_config, "manual_replacements", None)
-            )
-            
-            # Set verbosity flag for replacement logging
-            try:
-                temp_config._replacement_verbose = replacement_requested  # type: ignore[attr-defined]
-            except Exception:
-                pass
-
             # Auto-detect unpaired enzymatic crosslinks and stage manual replacements
             auto_manual_replacements: List[str] = []
-            auto_manual_file: Optional[Path] = None
             if system:
                 try:
-                    finder = UnpairedCrosslinkFinder(base_dir=working_dir_root)
-                    auto_manual_replacements, auto_manual_file = finder.run()
+                    finder = UnpairedCrosslinkFinder(
+                        base_dir=working_dir_root,
+                        system=system,
+                    )
+                    auto_manual_replacements, _ = finder.run()
                     if auto_manual_replacements:
-                        temp_config.manual_replacements = auto_manual_replacements
+                        existing_manual = [
+                            str(instr).strip()
+                            for instr in (getattr(temp_config, "manual_replacements", None) or [])
+                            if str(instr).strip()
+                        ]
+                        merged_manual: List[str] = []
+                        seen_manual = set()
+                        for instruction in existing_manual + auto_manual_replacements:
+                            if instruction not in seen_manual:
+                                merged_manual.append(instruction)
+                                seen_manual.add(instruction)
+                        temp_config.manual_replacements = merged_manual
                         temp_config.replace_bool = True
                         temp_config.auto_fix_unpaired = True
                         
@@ -478,6 +448,21 @@ class GeometryService:
                 and float(temp_config.ratio_replace) > 0
             ):
                 temp_config.replace_bool = True
+
+            replacement_requested = bool(
+                temp_config.replace_bool
+                or getattr(temp_config, "auto_fix_unpaired", False)
+                or (
+                    temp_config.ratio_replace is not None
+                    and float(temp_config.ratio_replace) > 0
+                )
+                or temp_config.replace_file
+                or getattr(temp_config, "manual_replacements", None)
+            )
+            try:
+                temp_config._replacement_verbose = replacement_requested  # type: ignore[attr-defined]
+            except Exception:
+                pass
 
             # For replacement we need the original working dir (not the geometry subdir)
             temp_config.working_directory = working_dir_root

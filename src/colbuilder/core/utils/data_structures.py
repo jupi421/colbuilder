@@ -122,6 +122,7 @@ class CrosslinkPair:
         position1 (CrosslinkPosition): First position in crosslink
         position2 (CrosslinkPosition): Second position in crosslink
         position3 (Optional[CrosslinkPosition]): Optional third position for trivalent crosslinks
+        position3b (Optional[CrosslinkPosition]): Optional second atom on the third residue
         terminal_type (str): Terminal type (N or C)
     """
 
@@ -129,10 +130,26 @@ class CrosslinkPair:
     position2: CrosslinkPosition
     position3: Optional[CrosslinkPosition] = None
     terminal_type: str = field(default="N")
+    position3b: Optional[CrosslinkPosition] = None
 
     def __post_init__(self):
         if self.terminal_type not in {"N", "C"}:
             raise ValueError(f"Terminal type must be N or C, got {self.terminal_type}")
+        if self.position3b is not None and self.position3 is None:
+            raise ValueError("position3b requires position3 to be set")
+        if self.position3 is not None and self.position3b is not None:
+            primary_site = (
+                self.position3.residue_number,
+                self.position3.chain_id,
+                self.position3.residue_type,
+            )
+            secondary_site = (
+                self.position3b.residue_number,
+                self.position3b.chain_id,
+                self.position3b.residue_type,
+            )
+            if primary_site != secondary_site:
+                raise ValueError("position3 and position3b must refer to the same residue")
 
     @property
     def is_trivalent(self) -> bool:

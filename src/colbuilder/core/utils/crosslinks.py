@@ -173,8 +173,16 @@ def extract_crosslinks_from_dataframe(
                 continue
 
             pos3 = None
-            if "P3" in row and row["P3"] != "NONE":
-                pos3 = parse_crosslink_position(row["P3"], row["R3"], row["A31"])
+            pos3b = None
+            if "P3" in row and pd.notna(row["P3"]) and str(row["P3"]).strip() != "NONE":
+                p3 = str(row["P3"]).strip()
+                r3 = str(row["R3"]).strip()
+                a31 = str(row["A31"]).strip()
+                pos3 = parse_crosslink_position(p3, r3, a31)
+
+                a32 = row.get("A32", "NONE")
+                if pd.notna(a32) and str(a32).strip() != "NONE":
+                    pos3b = parse_crosslink_position(p3, r3, str(a32).strip())
 
             crosslinks.append(
                 CrosslinkPair(
@@ -182,6 +190,7 @@ def extract_crosslinks_from_dataframe(
                     position2=pos2,
                     position3=pos3,
                     terminal_type=terminal_type,
+                    position3b=pos3b,
                 )
             )
 
@@ -429,7 +438,11 @@ class CrosslinkOptimizer:
                     pair.position3.residue_type if pair.position3 else "NONE"
                 ),
                 "atom31": pair.position3.atom_name if pair.position3 else "NONE",
-                "atom32": pair.position3.atom_name if pair.position3 else "NONE",
+                "atom32": (
+                    pair.position3b.atom_name
+                    if pair.position3b
+                    else (pair.position3.atom_name if pair.position3 else "NONE")
+                ),
             }
             for pair in self.crosslink_pairs
         ]

@@ -31,6 +31,7 @@ from .system import System
 from .crystal import Crystal
 from .connect import Connect
 from .model import Model
+from .unpaired_crosslinks import UnpairedCrosslinkFinder
 
 LOG = setup_logger(__name__)
 
@@ -116,6 +117,77 @@ class CrosslinkReplacer:
         self.file_manager = None
         # Residues that are considered crosslink markers when parsing raw PDBs
         self._crosslink_resnames: Set[str] = set(REPLACEMENT_MAP.keys())
+
+    @staticmethod
+    def _normalize_replacement_list(instructions: Optional[List[str]]) -> List[str]:
+        """Return a stripped replacement list without empty entries."""
+        return [
+            str(instr).strip()
+            for instr in (instructions or [])
+            if str(instr).strip()
+        ]
+
+    @staticmethod
+    def _merge_replacement_lists(*instruction_sets: List[str]) -> List[str]:
+        """Merge replacement instructions while preserving order."""
+        merged: List[str] = []
+        seen: Set[str] = set()
+        for instruction_set in instruction_sets:
+            for instruction in instruction_set:
+                clean_instruction = str(instruction).strip()
+                if clean_instruction and clean_instruction not in seen:
+                    merged.append(clean_instruction)
+                    seen.add(clean_instruction)
+        return merged
+
+    async def auto_fix_unpaired_caps(
+        self,
+        source_dir: Path,
+        working_dir_root: Path,
+        config: ColbuilderConfig,
+        system: Any,
+        dest_dir: Optional[Path] = None,
+        allowed_resnames: Optional[Set[str]] = None,
+    ) -> Tuple[Path, List[str]]:
+        """
+        Detect unpaired crosslinks in ``source_dir`` and mutate them immediately.
+
+        Returns the directory containing the fixed caps and the applied replacement
+        instructions. When no unpaired residues are found, the source directory is
+        returned unchanged.
+        """
+        source_dir = Path(source_dir).resolve()
+        working_dir_root = Path(working_dir_root).resolve()
+        target_dir = Path(dest_dir).resolve() if dest_dir else source_dir
+
+        finder = UnpairedCrosslinkFinder(
+            base_dir=working_dir_root,
+            geom_dir=source_dir,
+            allowed_resnames=allowed_resnames,
+            system=system,
+        )
+        entries, _ = finder.run()
+        if not entries:
+            return source_dir, []
+
+        LOG.info(
+            "Auto-fixing %d unpaired crosslinks in %s",
+            len(entries),
+            source_dir,
+        )
+        await self._apply_manual_replacements_to_dir(
+            source_dir=source_dir,
+            dest_dir=target_dir,
+            manual_list=entries,
+            working_dir_root=working_dir_root,
+            config=config,
+            system=system,
+        )
+        try:
+            config.auto_fix_unpaired = True
+        except Exception:
+            pass
+        return target_dir, entries
 
     async def replace(
         self, system: Optional[System], config: ColbuilderConfig, temp_dir: Path
@@ -243,24 +315,32 @@ class CrosslinkReplacer:
             # =================================================================================
 
             source_dir = geometry_gen_dir
-            if getattr(config, "auto_fix_unpaired", False) and getattr(config, "manual_replacements", None):
-                await self._apply_manual_replacements_to_dir(
-                    source_dir=geometry_gen_dir,
+            if not geometry_gen_dir.exists() and replace_manual_dir.exists():
+                source_dir = replace_manual_dir
+
+            config.manual_replacements = self._normalize_replacement_list(
+                getattr(config, "manual_replacements", None)
+            )
+
+            if source_dir.exists():
+                fixed_source_dir, auto_fix_entries = await self.auto_fix_unpaired_caps(
+                    source_dir=source_dir,
                     dest_dir=replace_manual_dir,
-                    manual_list=[
-                        str(instr).strip()
-                        for instr in config.manual_replacements
-                        if str(instr).strip()
-                    ],
                     working_dir_root=working_dir_root,
                     config=config,
                     system=system,
                 )
-                if getattr(config, "_replacement_verbose", True):
-                    LOG.section("Running crosslinks replacement")
-                source_dir = replace_manual_dir
-            elif not geometry_gen_dir.exists() and replace_manual_dir.exists():
-                source_dir = replace_manual_dir
+                if auto_fix_entries:
+                    config.manual_replacements = self._merge_replacement_lists(
+                        config.manual_replacements,
+                        auto_fix_entries,
+                    )
+                    config.auto_fix_unpaired = True
+                    source_dir = fixed_source_dir
+                    if getattr(config, "_replacement_verbose", True):
+                        LOG.section("Running crosslinks replacement")
+            elif getattr(config, "_replacement_verbose", True):
+                LOG.debug("Source directory for replacement does not exist yet: %s", source_dir)
 
             if not source_dir.exists():
                 LOG.error(
@@ -328,20 +408,16 @@ class CrosslinkReplacer:
             # STEP 2: DETERMINE REPLACEMENT STRATEGY
             # =================================================================================
             
-            manual_list: List[str] = []
+            manual_list: List[str] = self._normalize_replacement_list(
+                getattr(config, "manual_replacements", None)
+            )
             ratio_requested = (
                 config.ratio_replace is not None
                 and float(config.ratio_replace) > 0
             )
             generated_from_ratio = False
 
-            # Check for manual replacements first
-            if not ratio_requested and getattr(config, "manual_replacements", None):
-                manual_list = [
-                    str(instr).strip()
-                    for instr in config.manual_replacements
-                    if str(instr).strip()
-                ]
+            if manual_list:
                 LOG.debug(f"Using {len(manual_list)} manual replacement instructions")
 
             # If ratio requested and we have connect groups, use connect-based replacement
@@ -352,25 +428,26 @@ class CrosslinkReplacer:
                 
                 if connect_groups:
                     records = self._load_crosslinks_from_models(type_dir)
-                    manual_list = self._build_ratio_replacements_from_connect(
+                    ratio_list = self._build_ratio_replacements_from_connect(
                         records=records,
                         connect_groups=connect_groups,
                         ratio_replace=float(config.ratio_replace),
                         scope=getattr(config, "ratio_replace_scope", "non_enzymatic"),
                         config=config,
                     )
-                    generated_from_ratio = bool(manual_list)
-                    LOG.debug(f"Generated {len(manual_list)} ratio-based instructions from connect groups")
+                    generated_from_ratio = bool(ratio_list)
+                    LOG.debug(f"Generated {len(ratio_list)} ratio-based instructions from connect groups")
                 else:
                     # Fall back to system-based ratio replacement
-                    manual_list = self._build_ratio_replacements(
+                    ratio_list = self._build_ratio_replacements(
                         system=system,
                         ratio_replace=float(config.ratio_replace),
                         fibril_length=config.fibril_length,
                         scope=getattr(config, "ratio_replace_scope", "non_enzymatic"),
                     )
-                    generated_from_ratio = bool(manual_list)
-                    LOG.debug(f"Generated {len(manual_list)} ratio-based instructions from system")
+                    generated_from_ratio = bool(ratio_list)
+                    LOG.debug(f"Generated {len(ratio_list)} ratio-based instructions from system")
+                manual_list = self._merge_replacement_lists(manual_list, ratio_list)
 
             # No replacements to make
             if not manual_list:
@@ -454,6 +531,19 @@ class CrosslinkReplacer:
                 )
 
             LOG.debug("Chimera replacements executed.")
+
+            _, post_fix_entries = await self.auto_fix_unpaired_caps(
+                source_dir=temp_dir,
+                dest_dir=temp_dir,
+                working_dir_root=working_dir_root,
+                config=config,
+                system=system,
+            )
+            if post_fix_entries:
+                LOG.info(
+                    "Auto-fixed %d residual unpaired crosslinks after replacement",
+                    len(post_fix_entries),
+                )
 
             # =================================================================================
             # STEP 4: AGGRESSIVE BACK-PROPAGATION (FIX TOPOLOGY)
@@ -586,31 +676,26 @@ class CrosslinkReplacer:
                 shutil.copy2(candidate_path, target_file_path)
 
             # Determine replacement strategy
-            manual_list: List[str] = []
+            manual_list: List[str] = self._normalize_replacement_list(
+                getattr(config, "manual_replacements", None)
+            )
             ratio_requested = config.ratio_replace is not None and float(config.ratio_replace) > 0
             generated_from_ratio = False
 
             # Check for manual replacements
-            if getattr(config, "manual_replacements", None):
-                manual_list = [
-                    str(instr).strip()
-                    for instr in config.manual_replacements
-                    if str(instr).strip()
-                ]
-
-            # If ratio requested, generate instructions
-            if not manual_list and ratio_requested:
+            if ratio_requested:
                 records = self._load_crosslinks_from_models(type_dir)
-                manual_list = self._build_ratio_replacements_from_records(
+                ratio_list = self._build_ratio_replacements_from_records(
                     records=records,
                     ratio_replace=float(config.ratio_replace),
                     fibril_length=getattr(config, "fibril_length", 0.0),
                     scope=getattr(config, "ratio_replace_scope", "non_enzymatic"),
                 )
-                generated_from_ratio = bool(manual_list)
+                manual_list = self._merge_replacement_lists(manual_list, ratio_list)
+                generated_from_ratio = bool(ratio_list)
 
             # Try loading from manual_replacements.txt file
-            if not manual_list and target_file_path.exists() and not ratio_requested:
+            if not manual_list and target_file_path.exists():
                 with open(target_file_path, "r") as f:
                     manual_list = [
                         line.strip()
@@ -683,6 +768,20 @@ class CrosslinkReplacer:
                 )
                 if system_from_caps:
                     self._recompute_connectivity_from_caps(system_from_caps, temp_dir)
+                    _, auto_entries = await self.auto_fix_unpaired_caps(
+                        source_dir=temp_dir,
+                        dest_dir=temp_dir,
+                        working_dir_root=working_dir_root,
+                        config=config,
+                        system=system_from_caps,
+                    )
+                    if auto_entries:
+                        self._combine_caps_to_pdb(
+                            source_dir=type_dir,
+                            output_pdb=output_pdb,
+                            template_pdb=local_pdb,
+                        )
+                        self._recompute_connectivity_from_caps(system_from_caps, temp_dir)
             except Exception as e:
                 LOG.warning(f"Failed to build system/connectivity from replaced caps: {e}")
 
@@ -1254,6 +1353,12 @@ class CrosslinkReplacer:
             except Exception:
                 pass
 
+        with open(dest_dir / "manual_replacements.txt", "w") as f:
+            for instruction in manual_list:
+                clean_instr = instruction.strip().strip('"').strip("'")
+                if clean_instr:
+                    f.write(f"{clean_instr}\n")
+
         type_dir_candidates = [source_dir]
         for sub in ["DT", "TD", "D", "T", "M", "NC", "DY"]:
             cand = source_dir / sub
@@ -1296,7 +1401,9 @@ class CrosslinkReplacer:
                 connect_file_txt = connect_file.with_suffix(".txt")
                 if connect_file_txt.exists():
                     connect_file = connect_file_txt
-            shutil.copy2(connect_file, dest_dir / "connect_from_colbuilder.txt")
+            dest_connect = dest_dir / "connect_from_colbuilder.txt"
+            if connect_file.resolve() != dest_connect.resolve():
+                shutil.copy2(connect_file, dest_connect)
         else:
             try:
                 connector = Connect(system=system)

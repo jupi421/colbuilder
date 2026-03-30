@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """
-Chimera script to replace specified residues with lysine.
+Chimera script to replace specified residues with lysine or arginine.
 
 This script is called by the GeometryReplacer to swap amino acids in a PDB file.
 Python 2.7 compatible version for use with Chimera.
